@@ -2,14 +2,16 @@ from collections.abc import Sequence
 
 from app.agents.models import AgentProfileRead
 from app.agents.service import AgentService
+from app.agents.sync import AgentSync
 from app.connectors.registry import Connector
 from app.planning.schemas import PlanningDecision, PlanningRequest, PlanValidationError, validate_dag
 
 
 class RequestRouter:
-    def __init__(self, planner, agent_service: AgentService):
+    def __init__(self, planner, agent_service: AgentService, agent_sync: AgentSync | None = None):
         self.planner = planner
         self.agent_service = agent_service
+        self.agent_sync = agent_sync
 
     async def requires_orchestration(self, message: str, request: PlanningRequest, profiles, connectors) -> bool:
         decision = await self.planner.plan(request.model_copy(update={"message": message}), profiles, connectors)
@@ -71,5 +73,7 @@ class RequestRouter:
                     "agent_assignment_reason": reason,
                 })
                 profiles_by_id[profile.id] = profile
+            if self.agent_sync is not None:
+                task = self.agent_sync.fit_task(request.user_id, task)
             updated_tasks.append(task)
         return decision.model_copy(update={"tasks": updated_tasks})

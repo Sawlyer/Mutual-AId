@@ -37,6 +37,8 @@ class Settings(BaseSettings):
     github_app_redirect_uri: str | None = None
     connector_token_encryption_key: SecretStr | None = None
     mcp_catalog_path: Path = BACKEND_DIR / "app" / "connectors" / "data" / "mcp_catalog.sqlite3"
+    mcp_servers_path: Path = BACKEND_DIR / "mcp.servers.json"
+    mcp_operation_timeout_seconds: float = Field(default=10.0, ge=0.2, le=60)
     mcp_allow_loopback: bool = False
 
     @property

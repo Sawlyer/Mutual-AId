@@ -11,6 +11,8 @@ from app.connectors.context import ConnectorToolContext
 from app.connectors.google_oauth import GoogleOAuthClient
 from app.connectors.github_oauth import GitHubAppOAuthClient
 from app.connectors.tools import ConnectorAuthorizationError, ToolRegistry
+from app.agents.sync import AgentSync
+from app.connectors.mcp_manager import MCPManager
 from app.connectors.mcp_runtime import McpAuthorizationError, McpRuntime, MCP_CONNECTOR_PREFIX
 from app.db import Database
 from app.executions.models import ExecutionRead, TaskRead
@@ -39,7 +41,7 @@ class AgentTaskExecutor:
     def __init__(self, settings: Settings, repository: ExecutionRepository, user_id: str, execution_id: str,
                  database: Database, tool_registry: ToolRegistry, google_oauth: GoogleOAuthClient | None,
                  github_oauth: GitHubAppOAuthClient | None = None, mcp_runtime: McpRuntime | None = None,
-                 agent_service: AgentService | None = None):
+                 agent_service: AgentService | None = None, mcp_manager: MCPManager | None = None):
         self.settings = settings
         self.repository = repository
         self.user_id = user_id
@@ -50,6 +52,7 @@ class AgentTaskExecutor:
         self.github_oauth = github_oauth
         self.mcp_runtime = mcp_runtime
         self.agent_service = agent_service
+        self.mcp_manager = mcp_manager
 
     async def __call__(self, task: TaskRead) -> str:
         if not self.settings.openai_configured:
@@ -68,10 +71,15 @@ class AgentTaskExecutor:
         static_ids = [connector_id for connector_id in task.connector_ids if not connector_id.startswith(MCP_CONNECTOR_PREFIX)]
         try:
             tools = self.tool_registry.tools_for_user(self.user_id, static_ids, self.database)
+            mcp_tools = []
             if mcp_ids:
-                if self.mcp_runtime is None:
+                if self.mcp_manager is None:
                     raise McpAuthorizationError("MCP runtime is unavailable")
-                self.mcp_runtime.validate_selection(self.user_id, mcp_ids)
+                mcp_tools = self.mcp_manager.function_tools(
+                    self.user_id, mcp_ids, conversation_id=conversation_id,
+                    agent_profile_id=task.agent_profile_id, execution_id=self.execution_id, task_id=task.id,
+                    repository=self.repository,
+                )
         except ConnectorAuthorizationError as error:
             raise RuntimeError("A required connector is no longer authorized") from error
         except McpAuthorizationError as error:
@@ -86,7 +94,7 @@ class AgentTaskExecutor:
             f"Completed dependency outputs: {dependency_results}\n"
             "Return the requested user-facing result. Report only information returned by authorized tools."
         )
-        if self.mcp_runtime:
+        if self.mcp_runtime and not mcp_ids:
             async with self.mcp_runtime.open_approved_servers(
                 self.user_id, mcp_ids, conversation_id=conversation_id, agent_profile_id=task.agent_profile_id,
             ) as mcp_servers:
@@ -99,9 +107,11 @@ class AgentTaskExecutor:
                 result = await Runner.run(agent, prompt, context=context, max_turns=self.settings.max_agent_turns,
                                           run_config=RunConfig(tracing_disabled=True))
         else:
-            agent = Agent(name=str(snapshot.get("name") or "Assistant"), instructions=instructions,
-                          model=self.settings.openai_model.strip(), model_settings=model_settings_for(self.settings),
-                          tools=tools)
+            agent = Agent(
+                name=str(snapshot.get("name") or "Assistant"), instructions=instructions,
+                model=self.settings.openai_model.strip(), model_settings=model_settings_for(self.settings),
+                tools=[*tools, *mcp_tools], mcp_servers=[], mcp_config={},
+            )
             result = await Runner.run(agent, prompt, context=context, max_turns=self.settings.max_agent_turns,
                                       run_config=RunConfig(tracing_disabled=True))
         if conversation_id:
@@ -160,7 +170,8 @@ class ExecutionCoordinator:
     def __init__(self, repository: ExecutionRepository, agent_service: AgentService, settings: Settings,
                  database: Database, tool_registry: ToolRegistry, google_oauth: GoogleOAuthClient | None,
                  github_oauth: GitHubAppOAuthClient | None = None, mcp_runtime: McpRuntime | None = None,
-                 result_reviewer: ResultReviewer | None = None):
+                 result_reviewer: ResultReviewer | None = None, mcp_manager: MCPManager | None = None,
+                 agent_sync: AgentSync | None = None):
         self.repository = repository
         self.agent_service = agent_service
         self.settings = settings
@@ -170,6 +181,8 @@ class ExecutionCoordinator:
         self.github_oauth = github_oauth
         self.mcp_runtime = mcp_runtime
         self.result_reviewer = result_reviewer
+        self.mcp_manager = mcp_manager
+        self.agent_sync = agent_sync
         self._background: dict[str, asyncio.Task[None]] = {}
         self._cancel: dict[str, asyncio.Event] = {}
         self._pause: dict[str, asyncio.Event] = {}
@@ -188,12 +201,40 @@ class ExecutionCoordinator:
         if len(snapshots) != len(profile_ids):
             raise PermissionError("An assigned agent profile is unavailable")
         execution = self.repository.create(user_id, conversation_id, plan, snapshots)
+        self._record_planned_mcp(user_id, execution)
         cancel_event = asyncio.Event()
         pause_event = asyncio.Event()
         self._cancel[execution.id] = cancel_event
         self._pause[execution.id] = pause_event
         self._background[execution.id] = asyncio.create_task(self.run(user_id, execution.id, cancel_event, pause_event))
         return execution
+
+    def _record_planned_mcp(self, user_id: str, execution: ExecutionRead) -> None:
+        planned = [
+            task for task in execution.tasks
+            if any(connector_id.startswith(MCP_CONNECTOR_PREFIX) for connector_id in task.connector_ids)
+        ]
+        if not planned:
+            self.repository.record_workflow_event(
+                user_id, execution.id, None, "mcp.planned",
+                "Aucun outil MCP n’est associé à ces tâches.", "ready",
+            )
+            return
+        for task in planned:
+            labels = []
+            for connector_id in task.connector_ids:
+                if not connector_id.startswith(MCP_CONNECTOR_PREFIX):
+                    continue
+                server_id = connector_id.removeprefix(MCP_CONNECTOR_PREFIX)
+                name = self.mcp_manager.server_name(user_id, server_id) if self.mcp_manager else None
+                tools = self.mcp_manager.readable_tool_names(user_id, server_id) if self.mcp_manager else []
+                label = name or server_id
+                if tools:
+                    label = f"{label} · {', '.join(tools[:4])}"
+                labels.append(label)
+            self.repository.record_workflow_event(
+                user_id, execution.id, task.id, "mcp.planned", " ; ".join(labels) or "Serveur MCP", "ready",
+            )
 
     async def run(
         self,
@@ -202,28 +243,14 @@ class ExecutionCoordinator:
         cancel_event: asyncio.Event | None = None,
         pause_event: asyncio.Event | None = None,
     ) -> None:
-        from app.executions.scheduler import DagScheduler
-
         execution = self.repository.get(user_id, execution_id)
         if execution is None:
             return
-        handler = AgentTaskExecutor(self.settings, self.repository, user_id, execution_id,
-                                    self.database, self.tool_registry, self.google_oauth, self.github_oauth,
-                                    self.mcp_runtime, self.agent_service)
-        user_semaphore = self._user_semaphores.setdefault(user_id, asyncio.Semaphore(self.settings.max_parallel_tasks))
-
-        async def execute_with_user_limit(task: TaskRead) -> str:
-            async with user_semaphore:
-                return await handler(task)
-
-        scheduler = DagScheduler(self.repository, execute_with_user_limit, user_id, execution_id,
-                                 max_concurrency=self.settings.max_parallel_tasks, cancel_event=cancel_event,
-                                 pause_event=pause_event, replanner=getattr(handler, "revise", None))
         try:
-            await scheduler.run()
+            await self._schedule(user_id, execution_id, cancel_event, pause_event)
             current = self.repository.get(user_id, execution_id)
             if current and current.status == "validating":
-                await self._review_completed_execution(user_id, current)
+                await self._review_completed_execution(user_id, current, cancel_event, pause_event)
             elif current and current.status in {"partial", "failed", "cancelled", "interrupted"} and current.result_review_status == "pending":
                 self.repository.set_result_review(
                     user_id, execution_id, "skipped", "La revue finale nécessite une exécution complète.",
@@ -247,7 +274,40 @@ class ExecutionCoordinator:
                 )
         self._persist_final_answer(user_id, execution_id)
 
-    async def _review_completed_execution(self, user_id: str, execution: ExecutionRead) -> None:
+    async def _schedule(
+        self, user_id: str, execution_id: str, cancel_event: asyncio.Event | None, pause_event: asyncio.Event | None,
+    ) -> None:
+        from app.executions.scheduler import DagScheduler
+
+        handler = AgentTaskExecutor(
+            self.settings, self.repository, user_id, execution_id, self.database, self.tool_registry,
+            self.google_oauth, self.github_oauth, self.mcp_runtime, self.agent_service, self.mcp_manager,
+        )
+        user_semaphore = self._user_semaphores.setdefault(user_id, asyncio.Semaphore(self.settings.max_parallel_tasks))
+
+        async def execute_with_user_limit(task: TaskRead) -> str:
+            async with user_semaphore:
+                return await handler(task)
+
+        async def adapt_agent(task: TaskRead, failure_type: str) -> bool:
+            if self.agent_sync is None or not task.agent_profile_id:
+                return False
+            return self.agent_sync.adapt_after_failure(
+                user_id, task.agent_profile_id, failure_type, execution_id, task.id,
+            )
+
+        scheduler = DagScheduler(
+            self.repository, execute_with_user_limit, user_id, execution_id,
+            max_concurrency=self.settings.max_parallel_tasks, cancel_event=cancel_event,
+            pause_event=pause_event, replanner=getattr(handler, "revise", None),
+            agent_adaptor=adapt_agent if self.agent_sync is not None else None,
+        )
+        await scheduler.run()
+
+    async def _review_completed_execution(
+        self, user_id: str, execution: ExecutionRead, cancel_event: asyncio.Event | None = None,
+        pause_event: asyncio.Event | None = None, *, allow_adaptation: bool = True,
+    ) -> None:
         if execution.result_review_status in {"verified", "needs_review"}:
             self.repository.set_execution_status(user_id, execution.id, "completed", "Revue précédente restaurée")
             return
@@ -269,6 +329,10 @@ class ExecutionCoordinator:
                     user_id, execution.id, "unavailable", "La revue automatique est indisponible; vérifiez le résultat manuellement.",
                 )
             else:
+                if await self._adapt_after_review(
+                    user_id, execution, review, cancel_event, pause_event, allow_adaptation,
+                ):
+                    return
                 self.repository.set_result_review(user_id, execution.id, review.verdict, review.feedback)
 
         reviewed = self.repository.get(user_id, execution.id)
@@ -279,6 +343,45 @@ class ExecutionCoordinator:
         else:
             detail = "Les tâches sont terminées; la revue IA n’a pas pu être effectuée."
         self.repository.set_execution_status(user_id, execution.id, "completed", detail)
+
+    async def _adapt_after_review(
+        self, user_id: str, execution: ExecutionRead, review: ExecutionResultReview,
+        cancel_event: asyncio.Event | None, pause_event: asyncio.Event | None, allow_adaptation: bool,
+    ) -> bool:
+        if not allow_adaptation or self.agent_sync is None or review.verdict != "needs_review":
+            return False
+        if self.repository.has_execution_event(user_id, execution.id, "execution.agent_adapted"):
+            return False
+        mcp_tasks = [
+            task for task in execution.tasks
+            if task.status == "completed" and not task.approval_required and task.agent_profile_id
+            and any(connector_id.startswith(MCP_CONNECTOR_PREFIX) for connector_id in task.connector_ids)
+        ]
+        if not mcp_tasks:
+            return False
+        adapted = False
+        for task in mcp_tasks:
+            if task.agent_profile_id and self.agent_sync.adapt_after_review(
+                user_id, task.agent_profile_id, execution.id, task.id,
+            ):
+                adapted = True
+        if not adapted:
+            return False
+        reopened = self.repository.reopen_completed_mcp_tasks(user_id, execution.id, [task.id for task in mcp_tasks])
+        if not reopened:
+            return False
+        await self._schedule(user_id, execution.id, cancel_event, pause_event)
+        refreshed = self.repository.get(user_id, execution.id)
+        if refreshed is not None and refreshed.status == "validating":
+            await self._review_completed_execution(
+                user_id, refreshed, cancel_event, pause_event, allow_adaptation=False,
+            )
+            return True
+        self.repository.set_result_review(user_id, execution.id, review.verdict, review.feedback)
+        self.repository.set_execution_status(
+            user_id, execution.id, "partial", "Les tâches sont terminées; la revue IA signale des points à vérifier.",
+        )
+        return True
 
     async def pause(self, user_id: str, execution_id: str) -> ExecutionRead | None:
         execution = self.repository.get(user_id, execution_id)

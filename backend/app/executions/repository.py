@@ -38,7 +38,7 @@ class ExecutionRepository:
         )
 
     @staticmethod
-    def _task(row) -> TaskRead:
+    def _task(row, tools_used: list[str] | None = None) -> TaskRead:
         attempts = row["attempts"] if "attempts" in row.keys() else 0
         return TaskRead(
             id=row["id"], title=row["title"], description=row["description"],
@@ -49,7 +49,27 @@ class ExecutionRepository:
             connector_ids=json.loads(row["connector_ids_json"]),
             expected_output=row["expected_output"], approval_required=bool(row["approval_required"]),
             status=row["status"], attempts=attempts, result=row["result"], error=row["error"],
+            tools_used=tools_used or [],
         )
+
+    @staticmethod
+    def _tools_used_map(connection, user_id: str, execution_id: str) -> dict[str, list[str]]:
+        rows = connection.execute(
+            """SELECT task_id, message FROM execution_events
+               WHERE user_id = ? AND execution_id = ? AND event_type = 'mcp.tool' AND task_id IS NOT NULL
+               ORDER BY id""",
+            (user_id, execution_id),
+        ).fetchall()
+        used: dict[str, list[str]] = {}
+        for row in rows:
+            parts = str(row["message"]).rsplit(" · ", 2)
+            if len(parts) != 3 or row["task_id"] is None:
+                continue
+            label = f"{parts[0]}/{parts[1]}"
+            labels = used.setdefault(str(row["task_id"]), [])
+            if label not in labels:
+                labels.append(label)
+        return used
 
     def _read(self, connection, user_id: str, execution_id: str) -> ExecutionRead | None:
         row = connection.execute("SELECT * FROM executions WHERE user_id = ? AND id = ?", (user_id, execution_id)).fetchone()
@@ -61,9 +81,10 @@ class ExecutionRepository:
                FROM execution_tasks t WHERE t.user_id = ? AND t.execution_id = ? ORDER BY t.rowid""",
             (user_id, execution_id),
         ).fetchall()
+        tools_used = self._tools_used_map(connection, user_id, execution_id)
         return ExecutionRead(
             id=row["id"], conversation_id=row["conversation_id"], status=row["status"], summary=row["summary"],
-            tasks=[self._task(task) for task in tasks],
+            tasks=[self._task(task, tools_used.get(task["id"], [])) for task in tasks],
             result_review_status=row["result_review_status"], result_review_feedback=row["result_review_feedback"],
             created_at=row["created_at"], updated_at=row["updated_at"],
         )
@@ -389,6 +410,100 @@ class ExecutionRepository:
                 "SELECT 1 FROM execution_events WHERE user_id = ? AND execution_id = ? AND task_id = ? AND event_type = ? LIMIT 1",
                 (user_id, execution_id, task_id, event_type),
             ).fetchone() is not None
+
+    def has_execution_event(self, user_id: str, execution_id: str, event_type: str) -> bool:
+        with self.database.connection() as connection:
+            return connection.execute(
+                """SELECT 1 FROM execution_events
+                   WHERE user_id = ? AND execution_id = ? AND task_id IS NULL AND event_type = ? LIMIT 1""",
+                (user_id, execution_id, event_type),
+            ).fetchone() is not None
+
+    def record_mcp_tool(
+        self, user_id: str, execution_id: str, task_id: str, server_name: str, tool_name: str, status: str,
+    ) -> None:
+        safe_status = "done" if status == "done" else "failed"
+        message = f"{server_name[:40]} · {tool_name[:64]} · {safe_status}"
+        self.record_workflow_event(user_id, execution_id, task_id, "mcp.tool", message, safe_status)
+
+    def record_workflow_event(
+        self, user_id: str, execution_id: str, task_id: str | None, event_type: str, message: str,
+        status: str | None = None,
+    ) -> None:
+        timestamp = utc_now()
+        with self.database.connection() as connection:
+            self._record_event(
+                connection, user_id, execution_id, task_id, event_type, message[:300], timestamp, status,
+            )
+
+    def reopen_failed_mcp_task(self, user_id: str, execution_id: str, task_id: str, summary: str) -> TaskRead | None:
+        summary = summary.strip()[:300]
+        if not summary:
+            return None
+        timestamp = utc_now()
+        with self.database.connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM execution_tasks WHERE user_id = ? AND execution_id = ? AND id = ?",
+                (user_id, execution_id, task_id),
+            ).fetchone()
+            if row is None or row["status"] != "failed" or row["approval_required"]:
+                return None
+            connectors = json.loads(row["connector_ids_json"])
+            if not any(str(item).startswith("mcp:") for item in connectors):
+                return None
+            already = connection.execute(
+                """SELECT 1 FROM execution_events
+                   WHERE user_id = ? AND execution_id = ? AND task_id = ? AND event_type = 'agent.adapted' LIMIT 1""",
+                (user_id, execution_id, task_id),
+            ).fetchone()
+            if already:
+                return None
+            connection.execute(
+                "UPDATE execution_tasks SET status = 'ready', error = NULL, updated_at = ? WHERE user_id = ? AND execution_id = ? AND id = ?",
+                (timestamp, user_id, execution_id, task_id),
+            )
+            self._record_event(
+                connection, user_id, execution_id, task_id, "agent.adapted", summary, timestamp, "ready",
+            )
+            row = connection.execute(
+                "SELECT * FROM execution_tasks WHERE user_id = ? AND execution_id = ? AND id = ?",
+                (user_id, execution_id, task_id),
+            ).fetchone()
+        return self._task(row)
+
+    def reopen_completed_mcp_tasks(self, user_id: str, execution_id: str, task_ids: list[str]) -> list[str]:
+        timestamp = utc_now()
+        reopened: list[str] = []
+        with self.database.connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            for task_id in task_ids:
+                row = connection.execute(
+                    "SELECT * FROM execution_tasks WHERE user_id = ? AND execution_id = ? AND id = ?",
+                    (user_id, execution_id, task_id),
+                ).fetchone()
+                if row is None or row["status"] != "completed" or row["approval_required"]:
+                    continue
+                connectors = json.loads(row["connector_ids_json"])
+                if not any(str(item).startswith("mcp:") for item in connectors):
+                    continue
+                connection.execute(
+                    """UPDATE execution_tasks SET status = 'ready', result = NULL, error = NULL, updated_at = ?
+                       WHERE user_id = ? AND execution_id = ? AND id = ?""",
+                    (timestamp, user_id, execution_id, task_id),
+                )
+                reopened.append(task_id)
+            if not reopened:
+                return []
+            connection.execute(
+                "UPDATE executions SET status = 'running', updated_at = ? WHERE user_id = ? AND id = ?",
+                (timestamp, user_id, execution_id),
+            )
+            self._record_event(
+                connection, user_id, execution_id, None, "execution.agent_adapted",
+                "Agents ajustés après la revue, nouvelle passe des tâches MCP.", timestamp, "running",
+            )
+        return reopened
 
     def list_artifacts(self, user_id: str, execution_id: str) -> list[ExecutionArtifactRead]:
         with self.database.connection() as connection:

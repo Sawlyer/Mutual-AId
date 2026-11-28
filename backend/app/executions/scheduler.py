@@ -7,6 +7,7 @@ from app.executions.models import TaskRead
 
 TaskHandler = Callable[[TaskRead], Awaitable[str]]
 TaskReplanner = Callable[[TaskRead, str], Awaitable[tuple[str, str]]]
+TaskAdaptor = Callable[[TaskRead, str], Awaitable[bool]]
 logger = logging.getLogger(__name__)
 
 
@@ -14,7 +15,7 @@ class DagScheduler:
     def __init__(self, repository: ExecutionRepository, handler: TaskHandler, user_id: str, execution_id: str,
                  max_concurrency: int = 3, cancel_event: asyncio.Event | None = None, max_attempts: int = 2,
                  task_timeout_seconds: float = 300, pause_event: asyncio.Event | None = None,
-                 replanner: TaskReplanner | None = None):
+                 replanner: TaskReplanner | None = None, agent_adaptor: TaskAdaptor | None = None):
         self.repository = repository
         self.handler = handler
         self.user_id = user_id
@@ -25,41 +26,86 @@ class DagScheduler:
         self.task_timeout_seconds = max(0.01, min(task_timeout_seconds, 900))
         self.pause_event = pause_event
         self.replanner = replanner
+        self.agent_adaptor = agent_adaptor
 
     async def _run_task(self, task: TaskRead, semaphore: asyncio.Semaphore) -> bool:
         async with semaphore:
             succeeded, failure_type = await self._run_attempts(task)
-            if succeeded or not self.replanner or task.connector_ids or task.approval_required:
+            if succeeded or self._stopped():
                 return succeeded
-            if (self.cancel_event and self.cancel_event.is_set()) or (self.pause_event and self.pause_event.is_set()):
+            if task.approval_required:
                 return False
-            if self.repository.has_task_event(self.user_id, self.execution_id, task.id, "task.replanned"):
+            if not task.connector_ids and self.replanner:
+                return await self._replan(task, failure_type)
+            if self._mcp_task(task) and self.agent_adaptor:
+                return await self._adapt(task, failure_type)
+            return False
+
+    def _stopped(self) -> bool:
+        return bool(
+            (self.cancel_event and self.cancel_event.is_set())
+            or (self.pause_event and self.pause_event.is_set())
+        )
+
+    @staticmethod
+    def _mcp_task(task: TaskRead) -> bool:
+        return any(connector_id.startswith("mcp:") for connector_id in task.connector_ids)
+
+    async def _replan(self, task: TaskRead, failure_type: str | None) -> bool:
+        if self.repository.has_task_event(self.user_id, self.execution_id, task.id, "task.replanned"):
+            return False
+        current_execution = self.repository.get(self.user_id, self.execution_id)
+        current_task = next((item for item in current_execution.tasks if item.id == task.id), None) if current_execution else None
+        if current_task is None or current_task.status != "failed" or self.replanner is None:
+            return False
+        try:
+            revised_description, public_summary = await asyncio.wait_for(
+                self.replanner(current_task, failure_type or "UnknownError"),
+                timeout=self.task_timeout_seconds,
+            )
+            if self.cancel_event and self.cancel_event.is_set():
                 return False
-            current_execution = self.repository.get(self.user_id, self.execution_id)
-            current_task = next((item for item in current_execution.tasks if item.id == task.id), None) if current_execution else None
-            if current_task is None or current_task.status != "failed":
-                return False
-            try:
-                revised_description, public_summary = await asyncio.wait_for(
-                    self.replanner(current_task, failure_type or "UnknownError"),
-                    timeout=self.task_timeout_seconds,
-                )
-                if self.cancel_event and self.cancel_event.is_set():
-                    return False
-                revised = self.repository.replan_failed_task(
-                    self.user_id, self.execution_id, task.id, revised_description, public_summary,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("Task replan failed (execution_id=%s, task_id=%s)", self.execution_id, task.id)
-                return False
-            if revised is None:
-                return False
-            if self.pause_event and self.pause_event.is_set():
-                return False
-            succeeded, _ = await self._run_attempts(revised)
-            return succeeded
+            revised = self.repository.replan_failed_task(
+                self.user_id, self.execution_id, task.id, revised_description, public_summary,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Task replan failed (execution_id=%s, task_id=%s)", self.execution_id, task.id)
+            return False
+        if revised is None or (self.pause_event and self.pause_event.is_set()):
+            return False
+        succeeded, _ = await self._run_attempts(revised)
+        return succeeded
+
+    async def _adapt(self, task: TaskRead, failure_type: str | None) -> bool:
+        if self.agent_adaptor is None or self.repository.has_task_event(
+            self.user_id, self.execution_id, task.id, "agent.adapted",
+        ):
+            return False
+        current_execution = self.repository.get(self.user_id, self.execution_id)
+        current_task = next((item for item in current_execution.tasks if item.id == task.id), None) if current_execution else None
+        if current_task is None or current_task.status != "failed":
+            return False
+        try:
+            adapted = await asyncio.wait_for(
+                self.agent_adaptor(current_task, failure_type or "UnknownError"),
+                timeout=self.task_timeout_seconds,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Agent adaptation failed (execution_id=%s, task_id=%s)", self.execution_id, task.id)
+            return False
+        if not adapted or (self.cancel_event and self.cancel_event.is_set()):
+            return False
+        reopened = self.repository.reopen_failed_mcp_task(
+            self.user_id, self.execution_id, task.id, "Profil ajusté avant une nouvelle tentative.",
+        )
+        if reopened is None or (self.pause_event and self.pause_event.is_set()):
+            return False
+        succeeded, _ = await self._run_attempts(reopened)
+        return succeeded
 
     async def _run_attempts(self, task: TaskRead) -> tuple[bool, str | None]:
         self.repository.transition_task(self.user_id, self.execution_id, task.id, "running", "Agent au travail")

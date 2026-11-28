@@ -27,6 +27,7 @@ const TaskNodeView = memo(function TaskNodeView({ data }: NodeProps<TaskNodeType
     <Handle type="target" position={Position.Left} className="!size-2 !border-0 !bg-muted-foreground/60" />
     <div className="flex items-start justify-between gap-2"><p className="line-clamp-2 min-h-10 text-xs font-semibold leading-5 text-foreground">{task.title}</p><Badge variant="outline" className="h-5 shrink-0 px-1.5 text-[9px] capitalize">{task.status.replaceAll('_', ' ')}</Badge></div>
     <p className="mt-2 truncate text-[10px] text-muted-foreground">{typeof agent === 'string' ? agent : task.capability_ids.join(' · ') || 'Assistant'}</p>
+    <ToolBadges tools={task.tools_used} />
     {task.result && <p className="mt-2 line-clamp-2 border-t border-border/60 pt-2 text-[10px] leading-4 text-muted-foreground">{task.result}</p>}
     <Handle type="source" position={Position.Right} className="!size-2 !border-0 !bg-primary/70" />
   </div>
@@ -77,11 +78,14 @@ export function WorkflowGraph({ execution, busy = false, onDecide }: WorkflowGra
   const selected = execution.tasks.find((task) => task.id === selectedId) ?? null
   if (execution.tasks.length === 0) return <div className="rounded-xl border border-dashed p-8 text-center text-sm text-muted-foreground">Cette exécution ne contient aucune tâche.</div>
 
-  return <div className={`grid gap-4 ${selected ? 'xl:grid-cols-[minmax(0,1fr)_300px]' : 'grid-cols-1'}`}>
+  return <div className="space-y-4">
+    <McpUsage tasks={execution.tasks} />
+    <div className={`grid gap-4 ${selected ? 'xl:grid-cols-[minmax(0,1fr)_300px]' : 'grid-cols-1'}`}>
     <section className="space-y-2 sm:hidden" aria-label="Liste du workflow">
       {execution.tasks.map((task, index) => <button type="button" key={task.id} onClick={() => setSelectedId((current) => current === task.id ? null : task.id)} aria-pressed={selectedId === task.id} className="w-full rounded-xl border bg-card p-4 text-left shadow-sm transition-colors aria-pressed:border-primary/50 aria-pressed:ring-2 aria-pressed:ring-primary/10">
         <span className="flex items-start justify-between gap-3"><span className="flex items-start gap-3"><span className="grid size-6 shrink-0 place-items-center rounded-md bg-muted text-xs">{index + 1}</span><span className="font-medium">{task.title}</span></span><Badge variant="outline" className="shrink-0 capitalize">{task.status.replaceAll('_', ' ')}</Badge></span>
         {task.dependencies.length > 0 && <span className="mt-2 block pl-9 text-xs text-muted-foreground">Dépend de : {task.dependencies.join(', ')}</span>}
+        <span className="mt-2 block pl-9"><ToolBadges tools={task.tools_used} /></span>
       </button>)}
     </section>
     <div className="hidden h-[540px] overflow-hidden rounded-xl border bg-muted/15 sm:block xl:h-[620px]" aria-label="Graphe des dépendances">
@@ -106,7 +110,27 @@ export function WorkflowGraph({ execution, busy = false, onDecide }: WorkflowGra
       </div>
       <TaskDetails task={selected} busy={busy} onDecide={onDecide} />
     </motion.aside>}
+    </div>
   </div>
+}
+
+function McpUsage({ tasks }: { tasks: ExecutionTask[] }) {
+  const used = [...new Set(tasks.flatMap((task) => task.tools_used ?? []))]
+  const planned = [...new Set(tasks.flatMap((task) => task.connector_ids.filter((id) => id.startsWith('mcp:'))))]
+  return <section aria-label="Outils MCP" className="rounded-xl border bg-card p-4">
+    <h2 className="text-sm font-semibold">Outils MCP</h2>
+    {used.length > 0
+      ? <div className="mt-2"><ToolBadges tools={used} /></div>
+      : planned.length > 0
+        ? <p className="mt-1 text-sm text-muted-foreground">{planned.length} serveur{planned.length > 1 ? 's' : ''} MCP prévu{planned.length > 1 ? 's' : ''} pour ces tâches.</p>
+        : <p className="mt-1 text-sm text-muted-foreground">Aucun outil MCP n’a été utilisé. Les tâches ont répondu sans serveur externe.</p>}
+  </section>
+}
+
+function ToolBadges({ tools }: { tools?: string[] }) {
+  if (!tools || tools.length === 0) return null
+  const visible = tools.slice(0, 3)
+  return <span className="mt-2 flex flex-wrap gap-1">{visible.map((tool) => <Badge key={tool} variant="outline" className="h-5 max-w-full truncate px-1.5 text-[9px]">{tool}</Badge>)}{tools.length > visible.length && <Badge variant="outline" className="h-5 px-1.5 text-[9px]">+{tools.length - visible.length}</Badge>}</span>
 }
 
 function TaskDetails({ task, busy, onDecide }: { task: ExecutionTask; busy: boolean; onDecide?: WorkflowGraphProps['onDecide'] }) {
@@ -115,6 +139,7 @@ function TaskDetails({ task, busy, onDecide }: { task: ExecutionTask; busy: bool
     {task.description && <section><h3 className="text-xs font-medium">Description</h3><p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">{task.description}</p></section>}
     <section><h3 className="text-xs font-medium">Agent</h3><p className="mt-1 text-sm text-muted-foreground">{typeof agent === 'string' ? agent : 'Assistant'}</p></section>
     {task.dependencies.length > 0 && <section><h3 className="text-xs font-medium">Dépendances</h3><ul className="mt-1 list-inside list-disc text-sm text-muted-foreground">{task.dependencies.map((item) => <li key={item}>{item}</li>)}</ul></section>}
+    {task.tools_used && task.tools_used.length > 0 && <section><h3 className="text-xs font-medium">Outils MCP</h3><div className="mt-2"><ToolBadges tools={task.tools_used} /></div></section>}
     {task.expected_output && <section><h3 className="text-xs font-medium">Résultat attendu</h3><p className="mt-1 text-sm text-muted-foreground">{task.expected_output}</p></section>}
     {task.result && <section><h3 className="text-xs font-medium">Résultat</h3><p className="mt-1 max-h-56 overflow-y-auto whitespace-pre-wrap rounded-lg bg-muted/60 p-3 text-sm">{task.result}</p></section>}
     {task.error && <section><h3 className="text-xs font-medium text-destructive">Erreur</h3><p className="mt-1 text-sm text-destructive">{task.error}</p></section>}
