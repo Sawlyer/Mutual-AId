@@ -11,7 +11,7 @@ from app.db import Database
 from app.usage import record_model_run_usage
 
 MAX_REVIEW_TASKS = 10
-MAX_REVIEW_RESULT_CHARS = 1_200
+MAX_REVIEW_RESULT_CHARS = 4_000
 
 
 class ExecutionResultReview(BaseModel):

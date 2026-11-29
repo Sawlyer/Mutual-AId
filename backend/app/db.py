@@ -175,6 +175,34 @@ class Database:
                     tool_name TEXT NOT NULL,
                     PRIMARY KEY (user_id, profile_id, server_id, tool_name)
                 );
+                CREATE TABLE IF NOT EXISTS mcp_invocations (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    execution_id TEXT,
+                    task_id TEXT,
+                    server_id TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    arguments_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    output_json TEXT,
+                    error TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS mcp_invocations_user_created ON mcp_invocations(user_id, created_at);
+                CREATE TABLE IF NOT EXISTS agent_mutations (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    profile_id TEXT NOT NULL,
+                    execution_id TEXT,
+                    task_id TEXT,
+                    trigger TEXT NOT NULL,
+                    tools_added_json TEXT NOT NULL,
+                    tools_removed_json TEXT NOT NULL,
+                    role_before TEXT NOT NULL DEFAULT '',
+                    role_after TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS agent_mutations_user_created ON agent_mutations(user_id, created_at);
                 CREATE TABLE IF NOT EXISTS agent_profiles (
                     id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL,
@@ -940,6 +968,104 @@ class Database:
             )
             cursor = connection.execute("DELETE FROM mcp_servers WHERE user_id = ? AND id = ?", (user_id, server_id))
         return cursor.rowcount == 1
+
+    def set_mcp_server_status(self, user_id: str, server_id: str, status: str, error: str | None) -> bool:
+        with self.connection() as connection:
+            cursor = connection.execute(
+                """UPDATE mcp_servers SET status = ?, last_checked_at = ?, last_error = ?, updated_at = ?
+                   WHERE user_id = ? AND id = ?""",
+                (status, utc_now(), error, utc_now(), user_id, server_id),
+            )
+        return cursor.rowcount == 1
+
+    def list_mcp_owner_ids(self) -> list[str]:
+        with self.connection() as connection:
+            rows = connection.execute(
+                """SELECT user_id FROM agent_profiles
+                   UNION SELECT user_id FROM mcp_servers
+                   ORDER BY user_id"""
+            ).fetchall()
+        return [str(row["user_id"]) for row in rows]
+
+    def insert_mcp_invocation(
+        self, invocation_id: str, user_id: str, execution_id: str | None, task_id: str | None,
+        server_id: str, tool_name: str, arguments: dict[str, object], status: str,
+        output: str | None, error: str | None,
+    ) -> None:
+        with self.connection() as connection:
+            connection.execute(
+                """INSERT INTO mcp_invocations
+                   (id, user_id, execution_id, task_id, server_id, tool_name, arguments_json, status, output_json, error, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (invocation_id, user_id, execution_id, task_id, server_id, tool_name,
+                 json.dumps(arguments, ensure_ascii=False), status, output, error, utc_now()),
+            )
+
+    def list_mcp_invocations(self, user_id: str) -> list[dict[str, object]]:
+        with self.connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM mcp_invocations WHERE user_id = ? ORDER BY created_at, id",
+                (user_id,),
+            ).fetchall()
+        invocations = []
+        for row in rows:
+            item = dict(row)
+            item["arguments"] = json.loads(item.pop("arguments_json"))
+            invocations.append(item)
+        return invocations
+
+    def insert_agent_mutation(
+        self, mutation_id: str, user_id: str, profile_id: str, trigger: str,
+        tools_added: list[str], tools_removed: list[str], role_before: str, role_after: str,
+        execution_id: str | None = None, task_id: str | None = None,
+    ) -> dict[str, object]:
+        timestamp = utc_now()
+        with self.connection() as connection:
+            connection.execute(
+                """INSERT INTO agent_mutations
+                   (id, user_id, profile_id, execution_id, task_id, trigger, tools_added_json, tools_removed_json,
+                    role_before, role_after, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (mutation_id, user_id, profile_id, execution_id, task_id, trigger,
+                 json.dumps(tools_added, ensure_ascii=False), json.dumps(tools_removed, ensure_ascii=False),
+                 role_before, role_after, timestamp),
+            )
+        return {
+            "id": mutation_id, "user_id": user_id, "profile_id": profile_id, "execution_id": execution_id,
+            "task_id": task_id, "trigger": trigger, "tools_added": tools_added, "tools_removed": tools_removed,
+            "role_before": role_before, "role_after": role_after, "created_at": timestamp,
+        }
+
+    def list_agent_mutations(self, user_id: str) -> list[dict[str, object]]:
+        with self.connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM agent_mutations WHERE user_id = ? ORDER BY created_at, id",
+                (user_id,),
+            ).fetchall()
+        mutations = []
+        for row in rows:
+            item = dict(row)
+            item["tools_added"] = json.loads(item.pop("tools_added_json"))
+            item["tools_removed"] = json.loads(item.pop("tools_removed_json"))
+            mutations.append(item)
+        return mutations
+
+    def retarget_auto_agent_profile(self, user_id: str, source_profile_id: str, target_profile_id: str) -> None:
+        with self.connection() as connection:
+            target = connection.execute(
+                "SELECT 1 FROM auto_agent_capabilities WHERE profile_id = ?",
+                (target_profile_id,),
+            ).fetchone()
+            if target is not None:
+                connection.execute(
+                    "DELETE FROM auto_agent_capabilities WHERE user_id = ? AND profile_id = ?",
+                    (user_id, source_profile_id),
+                )
+                return
+            connection.execute(
+                "UPDATE auto_agent_capabilities SET profile_id = ? WHERE user_id = ? AND profile_id = ?",
+                (target_profile_id, user_id, source_profile_id),
+            )
 
     def create_conversation(self, title: str, owner_id: str = "local-user") -> ConversationRead:
         conversation_id = str(uuid4())

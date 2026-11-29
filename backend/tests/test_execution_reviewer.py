@@ -97,6 +97,48 @@ def test_reviewer_marks_truncated_result_inputs_for_review(monkeypatch):
     assert review.verdict == "needs_review"
 
 
+def test_reviewer_keeps_normal_synthesis_results_complete(monkeypatch):
+    from app.config import Settings
+    from app.executions import reviewer as reviewer_module
+
+    calls = {}
+
+    class FakeAgent:
+        def __init__(self, **_kwargs):
+            pass
+
+    class FakeRunner:
+        @staticmethod
+        async def run(_agent, prompt, **_kwargs):
+            calls["payload"] = json.loads(prompt)
+            return SimpleNamespace(final_output={
+                "verdict": "verified",
+                "feedback": "Le dossier couvre les éléments demandés.",
+            })
+
+    monkeypatch.setattr(reviewer_module, "Agent", FakeAgent)
+    monkeypatch.setattr(reviewer_module, "Runner", FakeRunner)
+    result = "Dossier de synthèse\n" + "Recommandation vérifiable. " * 85
+    execution = _execution().model_copy(update={
+        "tasks": [TaskRead(
+            id="task-final", title="Dossier final", description="", dependencies=[],
+            capability_ids=[], agent_profile_id=None, connector_ids=[],
+            expected_output="Un dossier complet", approval_required=False, status="completed",
+            attempts=1, result=result,
+        )],
+    })
+
+    review = asyncio.run(ExecutionResultReviewer(
+        Settings(_env_file=None, openai_api_key="key", openai_model="gpt-test"),
+    ).review(execution))
+
+    task = calls["payload"]["tasks"][0]
+    assert task["result_excerpt"] == result
+    assert task["result_truncated"] is False
+    assert calls["payload"]["input_truncated"] is False
+    assert review.verdict == "verified"
+
+
 def test_repository_persists_result_review_and_records_an_event(tmp_path):
     database = Database(tmp_path / "review-persistence.sqlite3")
     database.initialize()

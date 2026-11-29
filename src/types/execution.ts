@@ -18,6 +18,7 @@ export interface ExecutionTask {
   attempts: number
   result: string | null
   error: string | null
+  tools_used?: string[]
 }
 
 export interface Execution {

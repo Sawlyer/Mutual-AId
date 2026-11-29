@@ -16,6 +16,7 @@ dist-ssr
 !.env.example
 backend/.venv/
 backend/data/
+backend/mcp.servers.json
 .worktrees/
 __pycache__/
 *.py[cod]

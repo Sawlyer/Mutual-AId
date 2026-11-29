@@ -68,6 +68,12 @@ const eventLabels: Record<string, string> = {
   'approval.required': 'Approbation requise',
   'approval.decided': 'Décision enregistrée',
   'artifact.created': 'Résultat enregistré',
+  'mcp.tool': 'Outil MCP',
+  'mcp.planned': 'Outils MCP',
+  'agent.mutated': 'Agent ajusté',
+  'agent.adapted': 'Agent ajusté',
+  'agent.merged': 'Agents fusionnés',
+  'execution.agent_adapted': 'Agents ajustés',
 }
 
 function eventDescription(event: ExecutionEvent) {

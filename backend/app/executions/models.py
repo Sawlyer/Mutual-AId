@@ -23,6 +23,7 @@ class TaskRead(BaseModel):
     attempts: int = 0
     result: str | None = None
     error: str | None = None
+    tools_used: list[str] = []
 
     model_config = ConfigDict(frozen=True)
 

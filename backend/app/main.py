@@ -21,6 +21,7 @@ from app.executions.coordinator import ExecutionCoordinator
 from app.executions.reviewer import ExecutionResultReviewer
 from app.executions.models import ExecutionArtifactContent, ExecutionArtifactRead, ExecutionEventRead
 from app.executions.repository import ExecutionRepository
+from app.agents.sync import AgentSync
 from app.planning.router import RequestRouter
 from app.planning.schemas import PlanningRequest, PlanValidationError
 from app.planning.service import PlanningAuthenticationError, Planner, PlanningUnavailable
@@ -37,6 +38,7 @@ from app.connectors.github_oauth import GITHUB_READ_PERMISSIONS, GitHubAppOAuthC
 from app.connectors.context import ConnectorToolContext
 from app.connectors.oauth import OAuthStateStore, TokenVault
 from app.connectors.mcp_catalog import McpCatalog, is_free_server, refresh_catalog
+from app.connectors.mcp_manager import MCPManager, McpActiveServer
 from app.connectors.mcp_models import (
     AgentMcpToolsRead, AgentMcpToolsUpdate, McpCatalogEntry, McpCatalogPage, McpCatalogRefresh,
     McpConversationActivation, McpConversationActivationRead, McpCredentialUpdate, McpServerCreate,
@@ -728,13 +730,14 @@ async def send_message_stream(
                 try:
                     planning_request = PlanningRequest(
                         user_id=user.id, conversation_id=conversation_id,
-                        message=prompt, enabled_connector_ids=payload.connector_ids,
+                        message=prompt, enabled_connector_ids=_orchestration_connector_ids(payload.connector_ids),
                     )
                     profiles = request.app.state.agent_service.list_profiles(user.id)
                     connector_catalog = [*request.app.state.connector_registry.list()]
                     connector_catalog.extend(
                         mcp_connector_definition(row) for row in database.list_mcp_servers(user.id)
                     )
+                    connector_catalog.extend(request.app.state.mcp_manager.file_connectors())
                     decision = await request.app.state.request_router.route(
                         planning_request, profiles, connector_catalog
                     )
@@ -861,6 +864,11 @@ def mcp_connector_definition(row: dict[str, object]) -> Connector:
     )
 
 
+def _orchestration_connector_ids(selected: list[str]) -> list[str]:
+    """Keep planning tools within the conversation's explicit connector selection."""
+    return list(dict.fromkeys(selected))
+
+
 def mcp_connector_read(row: dict[str, object]) -> ConnectorRead:
     connector = mcp_connector_definition(row)
     return ConnectorRead(
@@ -890,6 +898,19 @@ async def list_connectors(request: Request, database: Db, user: CurrentUser) -> 
         if _mcp_row_is_listed(request.app.state.mcp_catalog, row)
     )
     return catalog
+
+
+@router.get("/mcp/servers", response_model=list[McpActiveServer], summary="Lister les outils MCP actifs")
+async def list_active_mcp_servers(request: Request, user: CurrentUser) -> list[McpActiveServer]:
+    return request.app.state.mcp_manager.public_servers(user.id)
+
+
+@router.post("/mcp/refresh", response_model=list[McpActiveServer], dependencies=[Depends(rate_limit), TrustedOrigin],
+             summary="Redécouvrir les serveurs MCP et synchroniser les agents")
+async def refresh_active_mcp_servers(request: Request, user: CurrentUser) -> list[McpActiveServer]:
+    servers = await request.app.state.mcp_manager.refresh_user(user.id)
+    await asyncio.to_thread(request.app.state.agent_sync.sync_user, user.id, "refresh")
+    return servers
 
 
 @router.get("/connectors/mcp", response_model=list[McpServerRead], summary="Lister les serveurs MCP de l’espace de travail")
@@ -951,13 +972,15 @@ async def suggest_mcp_servers(payload: McpSuggestionQuery, request: Request, dat
              dependencies=[Depends(rate_limit), TrustedOrigin], summary="Découvrir les outils d’un serveur MCP")
 async def refresh_mcp_server(server_id: str, request: Request, user: CurrentUser) -> McpServerRead:
     try:
-        return await request.app.state.mcp_runtime.refresh_tools(user.id, server_id)
+        server = await request.app.state.mcp_runtime.refresh_tools(user.id, server_id)
     except HTTPException:
         raise
     except TimeoutError as error:
         raise HTTPException(status_code=504, detail="Le serveur MCP n’a pas répondu à temps.") from error
     except Exception as error:
         raise HTTPException(status_code=502, detail="Impossible d’inspecter ce serveur MCP.") from error
+    await _sync_mcp_agents(request, user.id)
+    return server
 
 
 @router.post("/connectors/mcp", response_model=McpServerRead, status_code=201,
@@ -999,21 +1022,28 @@ async def replace_mcp_credential(
 @router.patch("/connectors/mcp/{server_id}", response_model=McpServerRead,
              dependencies=[Depends(rate_limit), TrustedOrigin], summary="Activer ou désactiver un serveur MCP")
 async def set_mcp_server_enabled(
-    server_id: str, payload: McpServerEnabledUpdate, database: Db, settings: AppSettings, user: CurrentUser,
+    server_id: str, payload: McpServerEnabledUpdate, request: Request, database: Db, settings: AppSettings, user: CurrentUser,
 ) -> McpServerRead:
-    return McpService(database, settings).set_enabled(user.id, server_id, payload.enabled)
+    server = McpService(database, settings).set_enabled(user.id, server_id, payload.enabled)
+    await _sync_mcp_agents(request, user.id)
+    return server
 
 
 @router.put("/connectors/mcp/{server_id}/tools", response_model=McpServerRead,
             dependencies=[Depends(rate_limit), TrustedOrigin], summary="Choisir les outils MCP autorisés")
-async def update_mcp_server_tools(server_id: str, payload: McpServerUpdateTools, database: Db, settings: AppSettings, user: CurrentUser) -> McpServerRead:
-    return McpService(database, settings).set_allowed_tools(user.id, server_id, payload.tool_names)
+async def update_mcp_server_tools(
+    server_id: str, payload: McpServerUpdateTools, request: Request, database: Db, settings: AppSettings, user: CurrentUser,
+) -> McpServerRead:
+    server = McpService(database, settings).set_allowed_tools(user.id, server_id, payload.tool_names)
+    await _sync_mcp_agents(request, user.id)
+    return server
 
 
 @router.delete("/connectors/mcp/{server_id}", status_code=204,
                dependencies=[Depends(rate_limit), TrustedOrigin], summary="Supprimer un serveur MCP")
-async def delete_mcp_server(server_id: str, database: Db, settings: AppSettings, user: CurrentUser) -> Response:
+async def delete_mcp_server(server_id: str, request: Request, database: Db, settings: AppSettings, user: CurrentUser) -> Response:
     McpService(database, settings).delete_server(user.id, server_id)
+    await _sync_mcp_agents(request, user.id)
     return Response(status_code=204)
 
 
@@ -1232,6 +1262,25 @@ async def activate_conversation_mcp(
     return McpConversationActivationRead(server=server, connector_ids=connector_ids)
 
 
+def _on_mcp_state_change(agent_sync: AgentSync):
+    async def notify(user_id: str | None, _server_id: str) -> None:
+        if user_id:
+            await asyncio.to_thread(agent_sync.sync_user, user_id, "refresh")
+        else:
+            await asyncio.to_thread(agent_sync.sync_all, "refresh")
+
+    return notify
+
+
+async def _sync_mcp_agents(request: Request, user_id: str) -> None:
+    manager = getattr(request.app.state, "mcp_manager", None)
+    sync = getattr(request.app.state, "agent_sync", None)
+    if manager is None or sync is None:
+        return
+    await asyncio.to_thread(manager.adopt_user, user_id)
+    await asyncio.to_thread(sync.sync_user, user_id, "refresh")
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     install_mcp_assistant_instructions()
     app_settings = settings or Settings()
@@ -1242,7 +1291,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(_app: FastAPI):
         database.initialize()
         application.state.execution_repository.recover_interrupted()
+        await application.state.mcp_manager.start()
+        await asyncio.to_thread(application.state.agent_sync.sync_all, "startup")
         yield
+        await application.state.mcp_manager.shutdown()
 
     application = FastAPI(
         title="Mutual-AId API",
@@ -1274,6 +1326,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     install_secret_log_filter()
     application.state.mcp_catalog = McpCatalog(app_settings.mcp_catalog_path)
     application.state.mcp_runtime = McpRuntime(database, app_settings)
+    application.state.mcp_manager = MCPManager(database, app_settings)
     application.state.google_oauth = google_oauth
     application.state.github_oauth = github_oauth
     if google_oauth:
@@ -1306,12 +1359,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     profiles = AgentService(database)
     application.state.agent_service = profiles
     application.state.execution_repository = ExecutionRepository(database)
+    application.state.agent_sync = AgentSync(database, application.state.mcp_manager, application.state.execution_repository)
+    application.state.mcp_manager.on_state_change = _on_mcp_state_change(application.state.agent_sync)
     application.state.execution_coordinator = ExecutionCoordinator(
         application.state.execution_repository, profiles, app_settings, database,
         application.state.tool_registry, google_oauth, github_oauth, application.state.mcp_runtime,
-        ExecutionResultReviewer(app_settings, database),
+        ExecutionResultReviewer(app_settings, database), application.state.mcp_manager,
+        application.state.agent_sync,
     )
-    application.state.request_router = RequestRouter(Planner(app_settings, database), profiles)
+    application.state.request_router = RequestRouter(
+        Planner(app_settings, database), profiles, application.state.agent_sync,
+    )
     application.state.rate_limiter = RequestLimiter(app_settings.requests_per_minute)
     application.state.conversation_locks = defaultdict(asyncio.Lock)
     application.add_middleware(

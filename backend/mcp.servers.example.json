@@ -1,0 +1,12 @@
+{
+  "servers": [
+    {
+      "id": "example-stdio",
+      "name": "Exemple local",
+      "transport": "stdio",
+      "command": "python",
+      "args": ["-m", "examples.readonly_mcp"],
+      "enabled": false
+    }
+  ]
+}

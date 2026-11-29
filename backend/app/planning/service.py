@@ -19,7 +19,8 @@ Return a concise user-facing summary and, only for complex work, a small task DA
 capability IDs, connector IDs, and agent profile IDs. When a known enabled profile's name, description, or skills
 fit a task, set its exact agent_profile_id. Use capability IDs for template-based automatic profile selection only
 when no known profile is a good fit; do not invent a profile. Use only capability IDs and connector IDs listed in
-the input. Never invent tools, OAuth scopes, connector access, or completed actions. You have no tools and must not attempt
+the input. When a task must read external data, assign the listed connector whose tools can provide it;
+do not leave that lookup with an empty connector list. Never invent tools, OAuth scopes, connector access, or completed actions. You have no tools and must not attempt
 external actions. Use approval_required for any proposed external write. For simple requests, and for any
 request that cannot be expressed with the allowed capability IDs and connector IDs, set
 requires_orchestration=false and return no tasks. Ask a concise clarification when the goal is materially ambiguous.
@@ -59,15 +60,22 @@ class Planner:
             }
             for profile in profiles if profile.enabled
         ]
-        connector_ids = sorted(set(request.enabled_connector_ids) & {
-            connector.id for connector in connector_catalog if connector.availability == "available"
-        })
+        allowed_ids = set(request.enabled_connector_ids)
+        connectors = [
+            connector for connector in connector_catalog
+            if connector.id in allowed_ids and connector.availability == "available"
+        ]
+        connector_ids = sorted(connector.id for connector in connectors)
+        connector_summary = [
+            f"{connector.id} ({connector.name}: {', '.join(tool.name for tool in connector.available_tools[:12]) or 'aucun'})"
+            for connector in connectors
+        ]
         capability_ids = ["wellness_planning", "schedule_planning"]
         input_text = (
             f"User request:\n{request.message}\n\n"
             f"Known profiles:\n{profile_summary}\n\n"
             f"Allowed capability IDs: {capability_ids}\n"
-            f"Enabled and available connector IDs: {connector_ids}\n"
+            f"Enabled connectors: {connector_summary or ['none']}\n"
             "Return a plan with at most 12 tasks."
         )
         try:

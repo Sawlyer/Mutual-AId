@@ -10,6 +10,7 @@ import { orderCatalogEntries } from '@/features/connectors/mcp-catalog-order'
 import { McpServerCard } from '@/features/connectors/mcp-server-card'
 import { McpServerForm } from '@/features/connectors/mcp-server-form'
 import { ChatServiceError, chatAdapter, type McpCatalogEntry, type McpServerRecord } from '@/services/chat-adapters'
+import { listActiveMcpServers, refreshActiveMcpServers, type McpActiveServer } from '@/services/mcp-service'
 
 export function McpCatalogPage() {
   const [params, setParams] = useSearchParams()
@@ -31,6 +32,8 @@ export function McpCatalogPage() {
   const [deactivatingId, setDeactivatingId] = useState<string | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [refreshNotice, setRefreshNotice] = useState<string | null>(null)
+  const [activeServers, setActiveServers] = useState<McpActiveServer[]>([])
+  const [refreshingTools, setRefreshingTools] = useState(false)
 
   useEffect(() => {
     if (chatAdapter.mode !== 'openai') return
@@ -46,8 +49,22 @@ export function McpCatalogPage() {
     if (chatAdapter.mode !== 'openai') return
     let cancelled = false
     void chatAdapter.listMcpServers().then((items) => { if (!cancelled) setServers([...items].reverse()) }).catch(() => { if (!cancelled) setServers([]) })
+    void listActiveMcpServers().then((items) => { if (!cancelled) setActiveServers(items) }).catch(() => { if (!cancelled) setActiveServers([]) })
     return () => { cancelled = true }
   }, [])
+
+  async function refreshActiveTools() {
+    setRefreshingTools(true)
+    setRefreshNotice(null)
+    try {
+      setActiveServers(await refreshActiveMcpServers())
+      setRefreshNotice('Outils MCP actualisés.')
+    } catch (reason) {
+      setRefreshNotice(reason instanceof Error ? reason.message : 'Les outils n’ont pas pu être actualisés.')
+    } finally {
+      setRefreshingTools(false)
+    }
+  }
 
   useEffect(() => {
     if (!activateId || chatAdapter.mode !== 'openai') return
@@ -155,6 +172,18 @@ export function McpCatalogPage() {
     {forAgentId && <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-info/20 bg-info/5 px-4 py-3 text-sm text-info"><p>Ajoutez et testez un serveur ici. Dans « Mes serveurs MCP », approuvez uniquement les outils nécessaires, puis revenez à l’agent pour les lui affecter.</p><Button variant="outline" size="sm" render={<Link to={`/agents/${encodeURIComponent(forAgentId)}?mcp_added=1`} />} nativeButton={false}>Retour à l’agent</Button></div>}
 
     {chatAdapter.mode !== 'openai' ? <Card><CardContent className="py-8 text-sm text-muted-foreground">Le catalogue MCP nécessite le backend connecté.</CardContent></Card> : <>
+      <Card><CardContent className="space-y-3 p-4">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold">Outils actifs</h3>
+            <p className="text-xs text-muted-foreground">Outils de lecture prêts, sans configuration supplémentaire.</p>
+          </div>
+          <Button type="button" size="sm" variant="outline" disabled={refreshingTools} onClick={() => void refreshActiveTools()}>{refreshingTools ? 'Actualisation…' : 'Actualiser les outils'}</Button>
+        </div>
+        {activeServers.flatMap((server) => server.tools.map((tool) => `${server.name}/${tool.name}`)).length === 0
+          ? <p className="text-sm text-muted-foreground">Aucun outil MCP actif.</p>
+          : <ul className="flex flex-wrap gap-2">{activeServers.flatMap((server) => server.tools.map((tool) => <li key={`${server.id}:${tool.name}`} className="rounded-full bg-muted px-2 py-1 text-[11px] text-muted-foreground">{server.name} · {tool.name}</li>))}</ul>}
+      </CardContent></Card>
       <form className="flex flex-col gap-3 sm:flex-row" onSubmit={(event) => { event.preventDefault(); updateSearch({ q: draftQuery.trim(), page: 1 }) }}>
         <div className="relative min-w-0 flex-1">
           <Search aria-hidden="true" className="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />

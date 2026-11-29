@@ -695,3 +695,47 @@ def test_agent_task_executor_resolves_current_enabled_profile_skills(tmp_path, m
     assert "Cite every source." in captured_instructions[0]
     assert "Cite every source." not in captured_instructions[1]
     assert captured_reasoning_efforts == ["low", "low"]
+
+
+def test_agent_task_executor_includes_transitive_dependency_results(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.config import Settings
+    from app.connectors.registry import ConnectorRegistry
+    from app.connectors.tools import ToolRegistry
+    from app.executions import coordinator
+    from app.executions.coordinator import AgentTaskExecutor
+
+    database = Database(tmp_path / "execution-dependencies.sqlite3")
+    database.initialize()
+    conversation = database.create_conversation("Test", "owner")
+    repo = ExecutionRepository(database)
+    execution = repo.create("owner", conversation.id, ExecutionPlan(summary="Prepare a dossier", tasks=[
+        PlannedTask(id="plan", title="Create plan"),
+        PlannedTask(id="recommendations", title="Write recommendations", dependencies=["plan"]),
+        PlannedTask(id="unrelated", title="Unrelated work"),
+        PlannedTask(id="final", title="Assemble final dossier", dependencies=["recommendations"]),
+    ]))
+    repo.complete_task("owner", execution.id, "plan", "UPSTREAM_PLAN_CONTENT")
+    repo.complete_task("owner", execution.id, "recommendations", "DIRECT_RECOMMENDATION_CONTENT")
+    repo.complete_task("owner", execution.id, "unrelated", "UNRELATED_OUTPUT")
+    task = repo.get("owner", execution.id).tasks[3]
+    settings = Settings(
+        database_path=database.path, openai_api_key="test-key", openai_model="test-model",
+    )
+    captured_prompts = []
+
+    async def fake_run(_agent, prompt, **_kwargs):
+        captured_prompts.append(prompt)
+        return SimpleNamespace(final_output="Final dossier")
+
+    monkeypatch.setattr(coordinator.Runner, "run", fake_run)
+    executor = AgentTaskExecutor(
+        settings, repo, "owner", execution.id, database, ToolRegistry(ConnectorRegistry()), None,
+    )
+
+    asyncio.run(executor(task))
+
+    assert "UPSTREAM_PLAN_CONTENT" in captured_prompts[0]
+    assert "DIRECT_RECOMMENDATION_CONTENT" in captured_prompts[0]
+    assert "UNRELATED_OUTPUT" not in captured_prompts[0]

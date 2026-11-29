@@ -24,4 +24,20 @@ describe('WorkflowGraph', () => {
     expect(markup).toContain('react-flow__controls')
     expect(markup).not.toContain('react-flow__minimap')
   })
+
+  it('shows the MCP tools used by a task', () => {
+    const markup = renderToStaticMarkup(<WorkflowGraph execution={{
+      ...execution,
+      tasks: [{ ...execution.tasks[0], tools_used: ['Docs/search'] }],
+    }} />)
+
+    expect(markup).toContain('Docs/search')
+  })
+
+  it('explains when an execution did not use MCP', () => {
+    const markup = renderToStaticMarkup(<WorkflowGraph execution={execution} />)
+
+    expect(markup).toContain('Outils MCP')
+    expect(markup).toContain('Aucun outil MCP n’a été utilisé.')
+  })
 })
