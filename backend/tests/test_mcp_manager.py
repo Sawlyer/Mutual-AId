@@ -103,6 +103,7 @@ def test_tool_routing_timeout_and_private_audit(tmp_path):
     ]})
     asyncio.run(manager.refresh_user("local-user"))
     conversation = database.create_conversation("Test", "local-user")
+    database.set_conversation_connector_ids("local-user", conversation.id, ["mcp:docs", "mcp:slow"])
     repository = ExecutionRepository(database)
     execution = repository.create("local-user", conversation.id, ExecutionPlan(summary="Lire", tasks=[
         PlannedTask(id="read", title="Lire", connector_ids=["mcp:docs"]),
@@ -117,7 +118,7 @@ def test_tool_routing_timeout_and_private_audit(tmp_path):
         routed, slow = await asyncio.gather(
             tools[0].on_invoke_tool(None, json.dumps({"q": "docs", "token": "secret"})),
             manager.call_tool(
-                "local-user", "slow", "search", {"q": "late"}, conversation_id=None, agent_profile_id=None,
+                "local-user", "slow", "search", {"q": "late"}, conversation_id=conversation.id, agent_profile_id=None,
                 execution_id=None, task_id=None, repository=None,
             ),
         )
@@ -140,33 +141,49 @@ def test_tool_routing_timeout_and_private_audit(tmp_path):
     assert repository.get("local-user", execution.id).tasks[0].tools_used == ["Docs/search"]
 
 
-def test_orchestration_can_use_a_ready_mcp_server_the_conversation_had_not_selected(tmp_path):
-    from app.connectors.mcp_catalog import McpCatalog
-    from app.main import _orchestration_connector_ids, _remember_planned_mcp_servers
+def test_orchestration_only_offers_explicitly_selected_connectors():
+    from app.main import _orchestration_connector_ids
 
-    database = Database(tmp_path / "planning-mcp.sqlite3")
-    database.initialize()
+    offered = _orchestration_connector_ids(["google_calendar"])
+
+    assert offered == ["google_calendar"]
+
+
+def test_file_mcp_requires_explicit_conversation_selection(tmp_path):
+    manager, database = _manager(tmp_path)
+    manager.load_document({"servers": [
+        {"id": "docs", "name": "Docs", "transport": "stdio", "command": "python", "args": ["server.py"], "enabled": True},
+    ]})
+    asyncio.run(manager.refresh_user("local-user"))
+    conversation = database.create_conversation("Test", "local-user")
+    endpoint = manager._endpoint_for("local-user", "docs")
+
+    assert endpoint is not None
+    assert manager._conversation_allows("local-user", conversation.id, endpoint) is False
+    database.set_conversation_connector_ids("local-user", conversation.id, ["mcp:docs"])
+    assert manager._conversation_allows("local-user", conversation.id, endpoint) is True
+
+
+def test_refresh_does_not_approve_new_read_tools_automatically(tmp_path):
+    from app.connectors.mcp_manager import CachedResource, CachedTool
+
+    manager, database = _manager(tmp_path)
     database.create_mcp_server("docs", "local-user", "Docs", "https://example.com/mcp", None)
     database.update_mcp_server_tools("local-user", "docs", [
-        {"name": "search", "description": "Search", "input_schema": {"type": "object", "properties": {}}, "access": "read", "requires_human_approval": False},
+        {"name": "approved", "description": "Approved", "input_schema": {}, "access": "read", "requires_human_approval": False},
     ])
-    database.set_mcp_server_approved_tools("local-user", "docs", ["search"])
+    database.set_mcp_server_approved_tools("local-user", "docs", ["approved"])
     database.set_mcp_server_enabled("local-user", "docs", True)
-    database.create_mcp_server("off", "local-user", "Off", "https://example.com/off", None)
-    database.create_mcp_server("theirs", "other-user", "Theirs", "https://example.com/other", None)
-    settings = Settings(_env_file=None, database_path=database.path, mcp_servers_path=tmp_path / "missing.json")
-    manager = MCPManager(database, settings, opener=None)
-    conversation = database.create_conversation("Test", "local-user")
+    endpoint = manager._endpoint_for("local-user", "docs")
 
-    offered = _orchestration_connector_ids(
-        database, McpCatalog(tmp_path / "missing-catalog.sqlite3"), "local-user", ["google_calendar"], manager,
-    )
-    _remember_planned_mcp_servers(database, "local-user", conversation.id, [
-        PlannedTask(id="read", title="Lire", connector_ids=["mcp:docs"]),
-    ])
+    assert endpoint is not None
+    manager._store_ready(endpoint, [
+        CachedTool("approved", "Approved", {}, True),
+        CachedTool("new-tool", "New", {}, True),
+    ], [CachedResource("guide", "Guide", "https://example.com/guide")])
 
-    assert offered == ["google_calendar", "mcp:docs"]
-    assert database.get_conversation_connector_ids("local-user", conversation.id) == ["mcp:docs"]
+    row = database.get_mcp_server("local-user", "docs")
+    assert json.loads(row["approved_tools_json"]) == ["approved"]
 
 
 def test_active_server_api_hides_another_users_server(tmp_path):

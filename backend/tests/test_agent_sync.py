@@ -59,7 +59,7 @@ def test_refresh_updates_grants_instructions_and_records_the_change(tmp_path):
     assert mutation["tools_removed"] == ["search"]
 
 
-def test_similar_auto_created_agents_merge_and_user_profiles_stay(tmp_path):
+def test_sync_does_not_merge_agents_without_user_confirmation(tmp_path):
     sync, database, _repository = _sync(tmp_path)
     _ready_server(database, "local-user", "server-1", ["search", "lookup"])
     _profile(database, "local-user", "a-keeper")
@@ -73,16 +73,13 @@ def test_similar_auto_created_agents_merge_and_user_profiles_stay(tmp_path):
     })
     database.set_agent_profile_skill_ids("local-user", "b-duplicate", [str(skill["id"])])
 
-    sync.merge_similar("local-user")
+    sync.sync_user("local-user", "refresh")
 
     assert database.get_agent_profile("local-user", "a-keeper")["enabled"] is True
-    assert database.get_agent_profile("local-user", "b-duplicate")["enabled"] is False
+    assert database.get_agent_profile("local-user", "b-duplicate")["enabled"] is True
     assert database.get_agent_profile("local-user", "user-agent")["enabled"] is True
-    assert {(item["server_id"], item["tool_name"]) for item in database.list_agent_mcp_tools("local-user", "a-keeper")} == {
-        ("server-1", "search"), ("server-1", "lookup"),
-    }
-    assert "a-keeper" in database.list_agent_skill_assignments("local-user", "skill-1")
-    assert database.list_agent_mutations("local-user")[0]["trigger"] == "merge"
+    assert "b-duplicate" in database.list_agent_skill_assignments("local-user", "skill-1")
+    assert all(item["trigger"] != "merge" for item in database.list_agent_mutations("local-user"))
 
 
 def test_routing_grants_missing_tools_and_can_create_a_specialist(tmp_path):
@@ -95,6 +92,7 @@ def test_routing_grants_missing_tools_and_can_create_a_specialist(tmp_path):
         id="read", title="Lire", connector_ids=["mcp:server-1"], agent_profile_id="agent-1",
     ))
     created = sync.fit_task("local-user", PlannedTask(id="more", title="Encore", connector_ids=["mcp:server-1"]))
+    reused = sync.fit_task("local-user", PlannedTask(id="again", title="Encore", connector_ids=["mcp:server-1"]))
 
     assert fitted.agent_profile_id == "agent-1"
     assert database.list_agent_mcp_tools("local-user", "agent-1") == [{"server_id": "server-1", "tool_name": "search"}]
@@ -102,6 +100,8 @@ def test_routing_grants_missing_tools_and_can_create_a_specialist(tmp_path):
     created_profile = database.get_agent_profile("local-user", created.agent_profile_id)
     assert created_profile["origin"] == "auto_created"
     assert database.list_agent_mcp_tools("local-user", created.agent_profile_id) == [{"server_id": "server-1", "tool_name": "search"}]
+    assert reused.agent_profile_id == created.agent_profile_id
+    assert len([profile for profile in database.list_agent_profiles("local-user") if profile["origin"] == "auto_created"]) == 1
 
 
 def test_failed_mcp_task_adapts_the_agent_once_and_retries(tmp_path):

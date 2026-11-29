@@ -707,10 +707,7 @@ async def send_message_stream(
                 try:
                     planning_request = PlanningRequest(
                         user_id=user.id, conversation_id=conversation_id,
-                        message=prompt, enabled_connector_ids=_orchestration_connector_ids(
-                            database, request.app.state.mcp_catalog, user.id, payload.connector_ids,
-                            request.app.state.mcp_manager,
-                        ),
+                        message=prompt, enabled_connector_ids=_orchestration_connector_ids(payload.connector_ids),
                     )
                     profiles = request.app.state.agent_service.list_profiles(user.id)
                     connector_catalog = [*request.app.state.connector_registry.list()]
@@ -722,7 +719,6 @@ async def send_message_stream(
                         planning_request, profiles, connector_catalog
                     )
                     if decision.requires_orchestration:
-                        _remember_planned_mcp_servers(database, user.id, conversation_id, decision.tasks)
                         execution = await request.app.state.execution_coordinator.start(
                             user.id, conversation_id, decision,
                         )
@@ -845,33 +841,9 @@ def mcp_connector_definition(row: dict[str, object]) -> Connector:
     )
 
 
-def _orchestration_connector_ids(
-    database: Database, catalog: McpCatalog, user_id: str, selected: list[str], manager: MCPManager,
-) -> list[str]:
-    identifiers = list(selected)
-    for row in database.list_mcp_servers(user_id):
-        if not _mcp_row_is_listed(catalog, row):
-            continue
-        connector = mcp_connector_definition(row)
-        if connector.availability == "available":
-            identifiers.append(connector.id)
-    identifiers.extend(connector.id for connector in manager.file_connectors())
-    return list(dict.fromkeys(identifiers))
-
-
-def _remember_planned_mcp_servers(database: Database, user_id: str, conversation_id: str, tasks) -> None:
-    planned = [
-        connector_id
-        for task in tasks
-        for connector_id in task.connector_ids
-        if connector_id.startswith(MCP_CONNECTOR_PREFIX)
-    ]
-    if not planned:
-        return
-    current = database.get_conversation_connector_ids(user_id, conversation_id)
-    merged = list(dict.fromkeys([*current, *planned]))
-    if merged != current:
-        database.set_conversation_connector_ids(user_id, conversation_id, merged)
+def _orchestration_connector_ids(selected: list[str]) -> list[str]:
+    """Keep planning tools within the conversation's explicit connector selection."""
+    return list(dict.fromkeys(selected))
 
 
 def mcp_connector_read(row: dict[str, object]) -> ConnectorRead:

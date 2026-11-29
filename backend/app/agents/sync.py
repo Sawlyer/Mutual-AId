@@ -46,37 +46,36 @@ class AgentSync:
             server_ids.update(_marked_servers(str(profile["instructions"])))
         for server_id in sorted(server_ids):
             self._sync_server(user_id, server_id, trigger, execution_id, task_id)
-        self.merge_similar(user_id)
-
-    def merge_similar(self, user_id: str) -> None:
-        groups: dict[tuple[str, ...], list[dict[str, object]]] = {}
-        for profile in self.database.list_agent_profiles(user_id):
-            if profile["origin"] != "auto_created" or not profile["enabled"]:
-                continue
-            capabilities = tuple(sorted(str(item) for item in profile["capability_ids"]))
-            if not capabilities:
-                continue
-            groups.setdefault(capabilities, []).append(profile)
-        for profiles in groups.values():
-            if len(profiles) < 2:
-                continue
-            ordered = sorted(profiles, key=lambda item: (str(item["created_at"]), str(item["id"])))
-            keeper = ordered[0]
-            for duplicate in ordered[1:]:
-                self._merge_into(user_id, keeper, duplicate)
 
     def fit_task(self, user_id: str, task: PlannedTask) -> PlannedTask:
         server_ids = _task_server_ids(task.connector_ids)
         if not server_ids:
             return task
         if task.agent_profile_id is None:
-            profile = self._create_specialist(user_id, server_ids)
+            profile = self._find_specialist(user_id, server_ids)
+            reused = profile is not None
+            if profile is None:
+                profile = self._create_specialist(user_id, server_ids)
             return task.model_copy(update={
                 "agent_profile_id": str(profile["id"]),
-                "agent_assignment_reason": "Profil créé automatiquement pour les outils MCP demandés.",
+                "agent_assignment_reason": (
+                    "Profil existant réutilisé pour les outils MCP demandés."
+                    if reused else "Profil créé automatiquement pour les outils MCP demandés."
+                ),
             })
         self._grant_servers(user_id, task.agent_profile_id, server_ids, "routing", None, task.id)
         return task
+
+    def _find_specialist(self, user_id: str, server_ids: list[str]) -> dict[str, object] | None:
+        required = set(server_ids)
+        candidates = [
+            profile for profile in self.database.list_agent_profiles(user_id)
+            if profile["origin"] == "auto_created" and profile["enabled"]
+            and required.issubset(_marked_servers(str(profile["instructions"])))
+        ]
+        if not candidates:
+            return None
+        return min(candidates, key=lambda profile: (str(profile["created_at"]), str(profile["id"])))
 
     def adapt_after_failure(self, user_id: str, profile_id: str, failure_type: str, execution_id: str, task_id: str) -> bool:
         safe_failure = re.sub(r"[^A-Za-z0-9_]", "", failure_type)[:40] or "Error"
@@ -179,37 +178,6 @@ class AgentSync:
         self._ensure_skill(user_id, profile_id, [item["tool_name"] for item in grants])
         self._record(user_id, profile_id, trigger, [], [], role_before, role, execution_id, task_id)
         return True
-
-    def _merge_into(self, user_id: str, keeper: dict[str, object], duplicate: dict[str, object]) -> None:
-        keeper_id = str(keeper["id"])
-        duplicate_id = str(duplicate["id"])
-        keeper_skills = _approved_skill_ids(self.database, user_id, keeper_id)
-        duplicate_skills = _approved_skill_ids(self.database, user_id, duplicate_id)
-        combined = list(dict.fromkeys([*keeper_skills, *duplicate_skills]))
-        if combined:
-            self.database.set_agent_profile_skill_ids(user_id, keeper_id, combined)
-        keeper_grants = current_pairs(self.database.list_agent_mcp_tools(user_id, keeper_id))
-        duplicate_grants = current_pairs(self.database.list_agent_mcp_tools(user_id, duplicate_id))
-        readable = {
-            (server_id, tool_name)
-            for server_id, tool_name in set(keeper_grants) | set(duplicate_grants)
-            if tool_name in self.manager.readable_tool_names(user_id, server_id)
-        }
-        self.database.replace_agent_mcp_tools(user_id, keeper_id, sorted(readable))
-        self.database.update_agent_profile(user_id, duplicate_id, {"enabled": False})
-        self.database.retarget_auto_agent_profile(user_id, duplicate_id, keeper_id)
-        fresh = self.database.get_agent_profile(user_id, keeper_id)
-        if fresh is not None:
-            role = _role_from(str(fresh["instructions"]), str(fresh["domain"]))
-            instructions = self._instructions_for(user_id, keeper_id, str(fresh["instructions"]), role)
-            self.database.update_agent_profile(user_id, keeper_id, {"instructions": instructions})
-            names = [tool_name for _server, tool_name in sorted(readable)]
-            self._ensure_skill(user_id, keeper_id, names)
-        added = sorted(tool for tool in readable - set(keeper_grants))
-        self._record(
-            user_id, keeper_id, "merge", [f"{server}/{tool}" for server, tool in added], [],
-            str(keeper["domain"]), str(keeper["domain"]), None, None,
-        )
 
     def _instructions_for(self, user_id: str, profile_id: str, instructions: str, role: str) -> str:
         base = _strip_block(instructions)

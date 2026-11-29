@@ -631,10 +631,6 @@ class MCPManager:
             for tool in tools
         ]
         self.database.update_mcp_server_tools(endpoint.user_id, endpoint.id, payload, status="ready", error=None)
-        if endpoint.enabled:
-            self.database.set_mcp_server_approved_tools(
-                endpoint.user_id, endpoint.id, [tool.name for tool in tools if tool.read_only],
-            )
 
     async def _mark_error(self, endpoint: ServerEndpoint, message: str) -> None:
         current = self._snapshots.get(self._snapshot_key(endpoint))
@@ -686,8 +682,6 @@ class MCPManager:
         return None
 
     def _conversation_allows(self, user_id: str, conversation_id: str | None, endpoint: ServerEndpoint) -> bool:
-        if endpoint.source == "file":
-            return True
         if not conversation_id:
             return False
         selected = set(self.database.get_conversation_connector_ids(user_id, conversation_id))
