@@ -31,6 +31,27 @@ class TaskRevision(BaseModel):
     summary: str = Field(min_length=1, max_length=300)
 
 
+def _completed_dependency_results(execution: ExecutionRead | None, task: TaskRead) -> dict[str, str]:
+    if execution is None:
+        return {}
+    tasks_by_id = {candidate.id: candidate for candidate in execution.tasks}
+    ancestors: set[str] = set()
+    pending = list(task.dependencies)
+    while pending:
+        dependency_id = pending.pop()
+        if dependency_id in ancestors:
+            continue
+        ancestors.add(dependency_id)
+        dependency = tasks_by_id.get(dependency_id)
+        if dependency is not None:
+            pending.extend(dependency.dependencies)
+    return {
+        candidate.id: candidate.result
+        for candidate in execution.tasks
+        if candidate.id in ancestors and candidate.result
+    }
+
+
 class ResultReviewer(Protocol):
     async def review(self, execution: ExecutionRead) -> ExecutionResultReview: ...
 
@@ -63,10 +84,7 @@ class AgentTaskExecutor:
             instructions = self.agent_service.instructions_for_profile(self.user_id, task.agent_profile_id) or instructions
         execution = self.repository.get(self.user_id, self.execution_id)
         conversation_id = execution.conversation_id if execution else ""
-        dependency_results = {
-            candidate.id: candidate.result for candidate in (execution.tasks if execution else [])
-            if candidate.id in task.dependencies and candidate.result
-        }
+        dependency_results = _completed_dependency_results(execution, task)
         mcp_ids = [connector_id for connector_id in task.connector_ids if connector_id.startswith(MCP_CONNECTOR_PREFIX)]
         static_ids = [connector_id for connector_id in task.connector_ids if not connector_id.startswith(MCP_CONNECTOR_PREFIX)]
         try:
