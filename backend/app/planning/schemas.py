@@ -23,6 +23,7 @@ class PlannedTask(BaseModel):
     dependencies: list[str] = Field(default_factory=list, max_length=30)
     capability_ids: list[str] = Field(default_factory=list, max_length=10)
     agent_profile_id: str | None = None
+    agent_proposal_id: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_-]*$")
     agent_assignment_reason: str = Field(default="", max_length=300)
     connector_ids: list[str] = Field(default_factory=list)
     expected_output: str = Field(default="", max_length=500)
@@ -38,6 +39,23 @@ class PlannedTask(BaseModel):
         return values
 
 
+class PlannedAgent(BaseModel):
+    id: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_-]*$")
+    name: str = Field(min_length=1, max_length=80)
+    domain: str = Field(min_length=2, max_length=64, pattern=r"^[a-z][a-z0-9_-]*$")
+    description: str = Field(min_length=1, max_length=500)
+    skill_catalog_ids: list[str] = Field(default_factory=list, max_length=3)
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    @field_validator("skill_catalog_ids")
+    @classmethod
+    def require_unique_skills(cls, values: list[str]) -> list[str]:
+        if len(values) != len(set(values)):
+            raise ValueError("Skill catalog IDs must be unique")
+        return values
+
+
 class ExecutionPlan(BaseModel):
     summary: str = Field(min_length=1, max_length=1000)
     tasks: list[PlannedTask] = Field(default_factory=list, max_length=30)
@@ -48,6 +66,7 @@ class ExecutionPlan(BaseModel):
 
 class PlanningDecision(ExecutionPlan):
     requires_orchestration: bool
+    proposed_agents: list[PlannedAgent] = Field(default_factory=list, max_length=8)
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
